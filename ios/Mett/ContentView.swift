@@ -1,14 +1,51 @@
+import AVFoundation
 import Photos
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct MediaFileTransferable: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mett_in_\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
+        }
+    }
+}
 
 private enum InspectorTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case exif = "EXIF"
     case iptc = "IPTC"
+    case video = "Video"
     case xmp = "XMP"
     var id: String { rawValue }
 }
+
+private let commonVideoFields: [(String, String)] = [
+    ("mp4:title", "Title (iTunes ©nam)"),
+    ("mp4:artist", "Artist / Author (©ART)"),
+    ("mp4:album", "Album (©alb)"),
+    ("mp4:date", "Creation Date (©day)"),
+    ("mp4:encoder", "Encoder / Software (©too)"),
+    ("mp4:copyright", "Copyright (©cpy)"),
+    ("mp4:description", "Description (desc)"),
+    ("mp4:comment", "Comment (©cmt)"),
+    ("qt:com.apple.quicktime.title", "QuickTime Title"),
+    ("qt:com.apple.quicktime.author", "QuickTime Author"),
+    ("qt:com.apple.quicktime.copyright", "QuickTime Copyright"),
+    ("qt:com.apple.quicktime.description", "QuickTime Description"),
+    ("qt:com.apple.quicktime.make", "QuickTime Make"),
+    ("qt:com.apple.quicktime.model", "QuickTime Model"),
+    ("qt:com.apple.quicktime.software", "QuickTime Software"),
+    ("qt:com.apple.quicktime.creationdate", "QuickTime Creation Date"),
+]
 
 private let commonExifFields: [(String, String)] = [
     ("ifd0:0x013b", "Artist / Author"),
@@ -45,9 +82,27 @@ private let commonXmpFields: [(String, String)] = [
     ("xmp:photoshop:Country", "Country"),
 ]
 
+private struct BatchItemState: Identifiable {
+    let id: Int
+    let pickerItem: PhotosPickerItem
+    let label: String
+    let isVideo: Bool
+    var status: String = "Ready"
+    var isDone: Bool = false
+    var isError: Bool = false
+}
+
 struct ContentView: View {
     @State private var pickerItem: PhotosPickerItem?
-    @State private var imageData: Data?
+    @State private var batchPickerItems: [PhotosPickerItem] = []
+    @State private var batchItems: [BatchItemState] = []
+    @State private var batchStripOptions = StripOptions(removeGps: true)
+    @State private var isBatchRunning = false
+    @State private var batchCompleted = 0
+    @State private var batchFailed = 0
+    @State private var batchFinished = false
+
+    @State private var mediaFileURL: URL?
     @State private var previewImage: UIImage?
     @State private var report: ImageReport?
     @State private var isLoading = false
@@ -59,6 +114,7 @@ struct ContentView: View {
     @State private var pendingExifEdits: [String: String?] = [:]
     @State private var pendingIptcEdits: [String: String?] = [:]
     @State private var pendingXmpEdits: [String: String?] = [:]
+    @State private var pendingVideoEdits: [String: String?] = [:]
     @State private var rawXmpOverride: String?
     @State private var stripOptions = StripOptions()
 
@@ -75,11 +131,21 @@ struct ContentView: View {
         pendingExifEdits.count
             + pendingIptcEdits.count
             + pendingXmpEdits.count
+            + pendingVideoEdits.count
             + (rawXmpOverride != nil ? 1 : 0)
             + (stripOptions.removeGps ? 1 : 0)
             + (stripOptions.removeAllExif ? 1 : 0)
             + (stripOptions.removeAllIptc ? 1 : 0)
             + (stripOptions.removeAllXmp ? 1 : 0)
+            + (stripOptions.removeAllVideoMeta ? 1 : 0)
+    }
+
+    private func visibleTabs(for report: ImageReport) -> [InspectorTab] {
+        if report.fileInfo.isVideo {
+            return [.overview, .video, .xmp]
+        } else {
+            return [.overview, .exif, .iptc, .xmp]
+        }
     }
 
     var body: some View {
@@ -87,11 +153,13 @@ struct ContentView: View {
             ZStack {
                 bg.ignoresSafeArea()
 
-                if let report {
+                if !batchItems.isEmpty {
+                    batchExportView
+                } else if let report {
                     VStack(spacing: 0) {
                         headerCard(report)
                         Picker("Section", selection: $selectedTab) {
-                            ForEach(InspectorTab.allCases) { tab in
+                            ForEach(visibleTabs(for: report)) { tab in
                                 Text(tab.rawValue).tag(tab)
                             }
                         }
@@ -119,7 +187,28 @@ struct ContentView: View {
             .navigationTitle("Mett")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if report != nil {
+                if !batchItems.isEmpty {
+                    if !isBatchRunning {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                clearBatch()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                } else if report != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        PhotosPicker(
+                            selection: $batchPickerItems,
+                            matching: .any(of: [.images, .videos]),
+                            photoLibrary: .shared()
+                        ) {
+                            Image(systemName: "square.stack.3d.up")
+                                .foregroundStyle(.white)
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             showCleanSheet = true
@@ -129,7 +218,7 @@ struct ContentView: View {
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        PhotosPicker(selection: $pickerItem, matching: .images) {
+                        PhotosPicker(selection: $pickerItem, matching: .any(of: [.images, .videos])) {
                             Image(systemName: "photo.badge.plus")
                                 .foregroundStyle(accent)
                         }
@@ -138,7 +227,11 @@ struct ContentView: View {
             }
             .onChange(of: pickerItem) { newItem in
                 guard let newItem else { return }
-                loadSelectedPhoto(newItem)
+                loadSelectedMedia(newItem)
+            }
+            .onChange(of: batchPickerItems) { newItems in
+                guard !newItems.isEmpty else { return }
+                loadBatchSelection(newItems)
             }
             .sheet(isPresented: $showCleanSheet) {
                 if let report {
@@ -151,6 +244,8 @@ struct ContentView: View {
                         pendingIptcEdits[tag.key] = newVal
                     } else if tag.key.hasPrefix("xmp:") {
                         pendingXmpEdits[tag.key] = newVal
+                    } else if tag.key.hasPrefix("mp4:") || tag.key.hasPrefix("qt:") {
+                        pendingVideoEdits[tag.key] = newVal
                     } else {
                         pendingExifEdits[tag.key] = newVal
                     }
@@ -160,6 +255,7 @@ struct ContentView: View {
                 let options: [(String, String)] = switch tab {
                 case .exif: commonExifFields
                 case .iptc: commonIptcFields
+                case .video: commonVideoFields
                 case .xmp: commonXmpFields
                 case .overview: []
                 }
@@ -167,6 +263,7 @@ struct ContentView: View {
                     switch tab {
                     case .exif: pendingExifEdits[key] = value
                     case .iptc: pendingIptcEdits[key] = value
+                    case .video: pendingVideoEdits[key] = value
                     case .xmp: pendingXmpEdits[key] = value
                     case .overview: break
                     }
@@ -207,14 +304,14 @@ struct ContentView: View {
                 .font(.title.bold())
                 .foregroundStyle(.white)
 
-            Text("View and edit EXIF, IPTC, and XMP tags locally on your iPhone—with a read-only C2PA / Content Credentials check powered by Rust.")
+            Text("View and edit EXIF, IPTC, XMP, and MP4/MOV video tags locally on your iPhone—with a read-only C2PA check powered by Rust.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
 
             HStack(spacing: 8) {
-                ForEach(["JPEG", "PNG", "WebP", "Rust Core"], id: \.self) { label in
+                ForEach(["JPEG", "PNG", "WebP", "MP4", "MOV"], id: \.self) { label in
                     Text(label)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -225,14 +322,34 @@ struct ContentView: View {
                 }
             }
 
-            PhotosPicker(selection: $pickerItem, matching: .images) {
-                Label("Pick an Image", systemImage: "photo.on.rectangle")
-                    .font(.headline)
-                    .foregroundStyle(Color.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 15)
-                    .background(accent)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+            VStack(spacing: 10) {
+                PhotosPicker(selection: $pickerItem, matching: .any(of: [.images, .videos])) {
+                    Label("Pick Image or Video", systemImage: "photo.on.rectangle")
+                        .font(.headline)
+                        .foregroundStyle(Color.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                        .background(accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+
+                PhotosPicker(
+                    selection: $batchPickerItems,
+                    matching: .any(of: [.images, .videos]),
+                    photoLibrary: .shared()
+                ) {
+                    Label("Batch Clean & Export", systemImage: "square.stack.3d.up")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(accent.opacity(0.55), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
             }
             .padding(.horizontal, 28)
             .padding(.top, 12)
@@ -243,22 +360,250 @@ struct ContentView: View {
         }
     }
 
+    private var batchExportView: some View {
+        let total = batchItems.count
+        let done = batchCompleted + batchFailed
+        let progress = total > 0 ? Double(done) / Double(total) : 0.0
+
+        return VStack(spacing: 0) {
+            List {
+                Section {
+                    Text("Applies the selected clean options to every selected image and video and saves new copies to your Photos library. C2PA remains untouched.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if isBatchRunning || batchFinished {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: progress)
+                                .tint(accent)
+                            Text(isBatchRunning
+                                 ? "Processing \(done) of \(total)..."
+                                 : "Done: \(batchCompleted) exported" + (batchFailed > 0 ? ", \(batchFailed) failed" : ""))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(batchFailed > 0 && batchFinished ? .yellow : .green)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    Text("Batch Clean & Export (\(total))")
+                }
+                .listRowBackground(surface)
+
+                Section("Clean Options") {
+                    Toggle("Remove GPS Location", isOn: $batchStripOptions.removeGps)
+                    Toggle("Remove All EXIF (Images)", isOn: $batchStripOptions.removeAllExif)
+                    Toggle("Remove All IPTC (JPEG)", isOn: $batchStripOptions.removeAllIptc)
+                    Toggle("Remove All Video Metadata (MP4/MOV)", isOn: $batchStripOptions.removeAllVideoMeta)
+                    Toggle("Remove All XMP (All Media)", isOn: $batchStripOptions.removeAllXmp)
+                }
+                .disabled(isBatchRunning)
+                .listRowBackground(surface)
+
+                Section {
+                    ForEach(batchItems) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: item.isVideo ? "video.fill" : "photo.fill")
+                                .foregroundStyle(accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.label)
+                                    .font(.subheadline.weight(.medium))
+                                Text(item.status)
+                                    .font(.caption)
+                                    .foregroundStyle(item.isError ? .red : (item.isDone ? .green : .secondary))
+                            }
+                            Spacer()
+                            if item.isError {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .foregroundStyle(.red)
+                            } else if item.isDone {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("Selected Media")
+                        Spacer()
+                        if !isBatchRunning {
+                            PhotosPicker(
+                                selection: $batchPickerItems,
+                                matching: .any(of: [.images, .videos]),
+                                photoLibrary: .shared()
+                            ) {
+                                Text("Reselect")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                    }
+                }
+                .listRowBackground(surface)
+            }
+            .scrollContentBackground(.hidden)
+
+            HStack(spacing: 12) {
+                Button(batchFinished ? "Done" : "Cancel") {
+                    clearBatch()
+                }
+                .foregroundStyle(.secondary)
+                .disabled(isBatchRunning)
+
+                Button {
+                    runBatchExport()
+                } label: {
+                    Text(isBatchRunning
+                         ? "Exporting..."
+                         : (batchFinished ? "Export Again (\(total))" : "Clean & Export All (\(total))"))
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .foregroundStyle(.black)
+                .disabled(isBatchRunning || total == 0)
+            }
+            .padding()
+            .background(surface)
+        }
+    }
+
+    private func loadBatchSelection(_ items: [PhotosPickerItem]) {
+        batchItems = items.enumerated().map { idx, item in
+            let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+            return BatchItemState(
+                id: idx,
+                pickerItem: item,
+                label: isVideo ? "Video \(idx + 1)" : "Image \(idx + 1)",
+                isVideo: isVideo
+            )
+        }
+        batchCompleted = 0
+        batchFailed = 0
+        batchFinished = false
+        isBatchRunning = false
+    }
+
+    private func runBatchExport() {
+        guard !batchItems.isEmpty, !isBatchRunning else { return }
+        let itemsSnapshot = batchItems
+        let req = EditRequest(strip: batchStripOptions)
+
+        isBatchRunning = true
+        batchCompleted = 0
+        batchFailed = 0
+        batchFinished = false
+        for idx in batchItems.indices {
+            batchItems[idx].status = "Waiting..."
+            batchItems[idx].isDone = false
+            batchItems[idx].isError = false
+        }
+
+        Task {
+            for (idx, entry) in itemsSnapshot.enumerated() {
+                await MainActor.run {
+                    if idx < batchItems.count { batchItems[idx].status = "Processing..." }
+                }
+
+                var inURL: URL?
+                var outURL: URL?
+                do {
+                    if entry.isVideo {
+                        guard let movie = try await entry.pickerItem.loadTransferable(type: MediaFileTransferable.self) else {
+                            throw RustBridgeError.message("Could not read video.")
+                        }
+                        inURL = movie.url
+                    } else {
+                        guard let data = try await entry.pickerItem.loadTransferable(type: Data.self) else {
+                            throw RustBridgeError.message("Could not read image.")
+                        }
+                        let tmp = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("mett_bin_\(UUID().uuidString).bin")
+                        try data.write(to: tmp)
+                        inURL = tmp
+                    }
+
+                    guard let src = inURL else { continue }
+                    let parsed = try RustBridge.inspectFile(src)
+                    let ext = switch parsed.fileInfo.mimeType {
+                    case "image/png": "png"
+                    case "image/webp": "webp"
+                    case "video/mp4": "mp4"
+                    case "video/quicktime": "mov"
+                    default: "jpg"
+                    }
+                    let dst = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("mett_bout_\(UUID().uuidString).\(ext)")
+                    outURL = dst
+
+                    _ = try RustBridge.applyEditsFile(inputURL: src, outputURL: dst, request: req)
+                    try await saveToPhotos(fileURL: dst, isVideo: parsed.fileInfo.isVideo)
+
+                    await MainActor.run {
+                        batchCompleted += 1
+                        if idx < batchItems.count {
+                            batchItems[idx].status = "Saved (\(parsed.fileInfo.format))"
+                            batchItems[idx].isDone = true
+                            batchItems[idx].isError = false
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        batchFailed += 1
+                        if idx < batchItems.count {
+                            batchItems[idx].status = error.localizedDescription
+                            batchItems[idx].isDone = true
+                            batchItems[idx].isError = true
+                        }
+                    }
+                }
+
+                if let inURL { try? FileManager.default.removeItem(at: inURL) }
+                if let outURL { try? FileManager.default.removeItem(at: outURL) }
+            }
+
+            await MainActor.run {
+                isBatchRunning = false
+                batchFinished = true
+                statusMessage = "Batch complete: \(batchCompleted) exported"
+                    + (batchFailed > 0 ? ", \(batchFailed) failed" : "")
+            }
+        }
+    }
+
+    private func clearBatch() {
+        batchItems = []
+        batchPickerItems = []
+        batchCompleted = 0
+        batchFailed = 0
+        batchFinished = false
+        isBatchRunning = false
+    }
+
     private func headerCard(_ report: ImageReport) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 if let previewImage {
-                    Image(uiImage: previewImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 52, height: 52)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    ZStack {
+                        Image(uiImage: previewImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 52, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        if report.fileInfo.isVideo {
+                            Image(systemName: "play.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(report.fileInfo.format)
                         .font(.headline)
                     let dims = (report.fileInfo.width != nil && report.fileInfo.height != nil)
                         ? "\(report.fileInfo.width!)×\(report.fileInfo.height!) • " : ""
-                    Text("\(dims)\(formatBytes(report.fileInfo.fileSizeBytes))")
+                    let dur = report.fileInfo.durationSeconds.map { "\(formatDuration($0)) • " } ?? ""
+                    Text("\(dims)\(dur)\(formatBytes(report.fileInfo.fileSizeBytes))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -266,8 +611,12 @@ struct ContentView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    badge("EXIF", active: report.fileInfo.hasExif, color: accent)
-                    badge("IPTC", active: report.fileInfo.hasIptc, color: accent)
+                    if report.fileInfo.isVideo {
+                        badge("VIDEO", active: report.fileInfo.hasVideoMeta, color: accent)
+                    } else {
+                        badge("EXIF", active: report.fileInfo.hasExif, color: accent)
+                        badge("IPTC", active: report.fileInfo.hasIptc, color: accent)
+                    }
                     badge("XMP", active: report.fileInfo.hasXmp, color: accent)
                     if report.fileInfo.hasGps {
                         badge("GPS", active: true, color: .yellow)
@@ -329,11 +678,17 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
                     HStack(spacing: 10) {
-                        summaryTile("EXIF", count: stripOptions.removeAllExif ? "Cleared" : "\(report.exifTags.count) tags") {
-                            selectedTab = .exif
-                        }
-                        summaryTile("IPTC", count: stripOptions.removeAllIptc ? "Cleared" : "\(report.iptcTags.count) tags") {
-                            selectedTab = .iptc
+                        if report.fileInfo.isVideo {
+                            summaryTile("VIDEO", count: stripOptions.removeAllVideoMeta ? "Cleared" : "\(report.videoTags.count) tags") {
+                                selectedTab = .video
+                            }
+                        } else {
+                            summaryTile("EXIF", count: stripOptions.removeAllExif ? "Cleared" : "\(report.exifTags.count) tags") {
+                                selectedTab = .exif
+                            }
+                            summaryTile("IPTC", count: stripOptions.removeAllIptc ? "Cleared" : "\(report.iptcTags.count) tags") {
+                                selectedTab = .iptc
+                            }
                         }
                         summaryTile("XMP", count: stripOptions.removeAllXmp ? "Cleared" : "\(report.xmpTags.count) tags") {
                             selectedTab = .xmp
@@ -350,7 +705,7 @@ struct ContentView: View {
                                 Text("Selective Privacy Clean")
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                Text("Strip GPS, EXIF, IPTC, or XMP and save a clean copy")
+                                Text(report.fileInfo.isVideo ? "Strip GPS, video metadata, or XMP and save a clean copy" : "Strip GPS, EXIF, IPTC, or XMP and save a clean copy")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -378,6 +733,13 @@ struct ContentView: View {
                 tab: .iptc,
                 tags: mergedTags(report.iptcTags, pending: pendingIptcEdits),
                 canAdd: report.fileInfo.format == "JPEG"
+            )
+
+        case .video:
+            tagList(
+                tab: .video,
+                tags: mergedTags(report.videoTags, pending: pendingVideoEdits),
+                canAdd: true
             )
 
         case .xmp:
@@ -464,19 +826,21 @@ struct ContentView: View {
                                 Image(systemName: "pencil").foregroundStyle(accent)
                             }
                             .buttonStyle(.plain)
-                        }
-                        Button {
-                            if tag.key.hasPrefix("iptc:") {
-                                pendingIptcEdits[tag.key] = nil
-                            } else if tag.key.hasPrefix("xmp:") {
-                                pendingXmpEdits[tag.key] = nil
-                            } else {
-                                pendingExifEdits[tag.key] = nil
+                            Button {
+                                if tag.key.hasPrefix("iptc:") {
+                                    pendingIptcEdits[tag.key] = nil
+                                } else if tag.key.hasPrefix("xmp:") {
+                                    pendingXmpEdits[tag.key] = nil
+                                } else if tag.key.hasPrefix("mp4:") || tag.key.hasPrefix("qt:") {
+                                    pendingVideoEdits[tag.key] = nil
+                                } else {
+                                    pendingExifEdits[tag.key] = nil
+                                }
+                            } label: {
+                                Image(systemName: "trash").foregroundStyle(.red)
                             }
-                        } label: {
-                            Image(systemName: "trash").foregroundStyle(.red)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .listRowBackground(surface)
                 }
@@ -512,8 +876,15 @@ struct ContentView: View {
             Form {
                 Section {
                     Toggle("Remove GPS Location", isOn: $stripOptions.removeGps)
-                    Toggle("Remove All EXIF (\(report.exifTags.count))", isOn: $stripOptions.removeAllExif)
-                    Toggle("Remove All IPTC (\(report.iptcTags.count))", isOn: $stripOptions.removeAllIptc)
+                    if report.fileInfo.isVideo {
+                        Toggle(
+                            "Remove All Video Metadata (\(report.videoTags.filter(\.editable).count))",
+                            isOn: $stripOptions.removeAllVideoMeta
+                        )
+                    } else {
+                        Toggle("Remove All EXIF (\(report.exifTags.count))", isOn: $stripOptions.removeAllExif)
+                        Toggle("Remove All IPTC (\(report.iptcTags.count))", isOn: $stripOptions.removeAllIptc)
+                    }
                     Toggle("Remove All XMP (\(report.xmpTags.count))", isOn: $stripOptions.removeAllXmp)
                 } footer: {
                     Text("C2PA Content Credentials are read-only and remain untouched.")
@@ -528,18 +899,41 @@ struct ContentView: View {
         }
     }
 
-    private func loadSelectedPhoto(_ item: PhotosPickerItem) {
+    private func loadSelectedMedia(_ item: PhotosPickerItem) {
         isLoading = true
         Task {
             do {
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    throw RustBridgeError.message("Could not read selected image.")
+                let isVideoItem = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+                let destURL: URL
+                let thumb: UIImage?
+
+                if isVideoItem {
+                    guard let movie = try await item.loadTransferable(type: MediaFileTransferable.self) else {
+                        throw RustBridgeError.message("Could not read selected video.")
+                    }
+                    destURL = movie.url
+                    thumb = generateVideoThumbnail(url: destURL)
+                } else {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        throw RustBridgeError.message("Could not read selected image.")
+                    }
+                    destURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("mett_in_\(UUID().uuidString).bin")
+                    try data.write(to: destURL)
+                    thumb = UIImage(data: data)
                 }
-                let parsed = try RustBridge.inspectImage(data)
+
+                let parsed = try RustBridge.inspectFile(destURL)
                 await MainActor.run {
-                    imageData = data
-                    previewImage = UIImage(data: data)
+                    if let old = mediaFileURL { try? FileManager.default.removeItem(at: old) }
+                    mediaFileURL = destURL
+                    previewImage = thumb
                     report = parsed
+                    if parsed.fileInfo.isVideo && (selectedTab == .exif || selectedTab == .iptc) {
+                        selectedTab = .overview
+                    } else if !parsed.fileInfo.isVideo && selectedTab == .video {
+                        selectedTab = .overview
+                    }
                     resetEdits()
                     isLoading = false
                 }
@@ -553,27 +947,44 @@ struct ContentView: View {
     }
 
     private func saveCopy() {
-        guard let source = imageData else { return }
+        guard let sourceURL = mediaFileURL, let currentReport = report else { return }
         let req = EditRequest(
             strip: stripOptions,
             exifEdits: pendingExifEdits.map { TagEdit(key: $0.key, value: $0.value) },
             iptcEdits: pendingIptcEdits.map { TagEdit(key: $0.key, value: $0.value) },
             xmpEdits: pendingXmpEdits.map { TagEdit(key: $0.key, value: $0.value) },
+            videoEdits: pendingVideoEdits.map { TagEdit(key: $0.key, value: $0.value) },
             rawXmpOverride: rawXmpOverride
         )
+        let ext = switch currentReport.fileInfo.mimeType {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        case "video/mp4": "mp4"
+        case "video/quicktime": "mov"
+        default: "jpg"
+        }
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mett_out_\(UUID().uuidString).\(ext)")
+
         isLoading = true
         Task {
             do {
-                let (outBytes, newReport, _) = try RustBridge.applyEdits(source, request: req)
-                try await saveToPhotos(outBytes)
+                let (newReport, _) = try RustBridge.applyEditsFile(
+                    inputURL: sourceURL,
+                    outputURL: outURL,
+                    request: req
+                )
+                try await saveToPhotos(fileURL: outURL, isVideo: currentReport.fileInfo.isVideo)
                 await MainActor.run {
-                    imageData = outBytes
+                    if let old = mediaFileURL { try? FileManager.default.removeItem(at: old) }
+                    mediaFileURL = outURL
                     if let newReport { report = newReport }
                     resetEdits()
                     isLoading = false
                     statusMessage = "Saved a clean copy to your Photos library."
                 }
             } catch {
+                try? FileManager.default.removeItem(at: outURL)
                 await MainActor.run {
                     errorMessage = error.localizedDescription
                     isLoading = false
@@ -582,21 +993,34 @@ struct ContentView: View {
         }
     }
 
-    private func saveToPhotos(_ data: Data) async throws {
+    private func saveToPhotos(fileURL: URL, isVideo: Bool) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw RustBridgeError.message("Photo Library add permission is required to save a copy.")
         }
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetCreationRequest.forAsset()
-            req.addResource(with: .photo, data: data, options: nil)
+            let resourceType: PHAssetResourceType = isVideo ? .video : .photo
+            req.addResource(with: resourceType, fileURL: fileURL, options: nil)
         }
+    }
+
+    private func generateVideoThumbnail(url: URL) -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 256, height: 256)
+        guard let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     private func resetEdits() {
         pendingExifEdits = [:]
         pendingIptcEdits = [:]
         pendingXmpEdits = [:]
+        pendingVideoEdits = [:]
         rawXmpOverride = nil
         stripOptions = StripOptions()
     }
@@ -639,6 +1063,17 @@ struct ContentView: View {
             return String(format: "%.1f KB", Double(bytes) / 1_024.0)
         }
         return "\(bytes) B"
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
     }
 }
 

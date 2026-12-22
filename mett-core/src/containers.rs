@@ -3,10 +3,12 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ContainerError {
-    #[error("Unsupported or unrecognized image format")]
+    #[error("Unsupported or unrecognized media format")]
     UnsupportedFormat,
-    #[error("Corrupted or truncated image data: {0}")]
+    #[error("Corrupted or truncated media data: {0}")]
     InvalidData(&'static str),
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
 pub fn detect_format(data: &[u8]) -> ImageFormat {
@@ -17,8 +19,74 @@ pub fn detect_format(data: &[u8]) -> ImageFormat {
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         ImageFormat::Webp
     } else {
+        detect_isobmff_video(data)
+    }
+}
+
+fn detect_isobmff_video(data: &[u8]) -> ImageFormat {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return ImageFormat::Unknown;
+    }
+    let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let ftyp_end = if box_size == 0 || box_size > data.len() {
+        data.len()
+    } else {
+        box_size
+    };
+    let major = &data[8..12];
+
+    // Never misclassify HEIF/HEIC/AVIF still images as videos
+    if is_image_brand(major) {
+        return ImageFormat::Unknown;
+    }
+    if major == b"qt  " {
+        return ImageFormat::Mov;
+    }
+    if is_mp4_brand(major) {
+        return ImageFormat::Mp4;
+    }
+
+    // Check compatible brands if major brand was unrecognized
+    let mut pos = 16;
+    let mut saw_qt = false;
+    let mut saw_mp4 = false;
+    while pos + 4 <= ftyp_end {
+        let brand = &data[pos..pos + 4];
+        if is_image_brand(brand) {
+            return ImageFormat::Unknown;
+        }
+        if brand == b"qt  " {
+            saw_qt = true;
+        } else if is_mp4_brand(brand) {
+            saw_mp4 = true;
+        }
+        pos += 4;
+    }
+    if saw_mp4 {
+        ImageFormat::Mp4
+    } else if saw_qt {
+        ImageFormat::Mov
+    } else {
         ImageFormat::Unknown
     }
+}
+
+fn is_image_brand(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+            | b"mif1" | b"msf1" | b"avif" | b"avis" | b"avio"
+    )
+}
+
+fn is_mp4_brand(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"mp41" | b"mp42" | b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6"
+            | b"avc1" | b"M4V " | b"M4VP" | b"M4A " | b"M4B " | b"mmp4" | b"f4v "
+            | b"3gp4" | b"3gp5" | b"3gp6" | b"3gp7" | b"3g2a" | b"3g2b" | b"3g2c"
+            | b"dash" | b"MSNV" | b"NDXC"
+    )
 }
 
 // ---------------------------------------------------------------------------

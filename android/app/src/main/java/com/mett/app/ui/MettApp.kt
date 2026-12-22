@@ -31,6 +31,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mett.app.*
 
+data class BatchItemState(
+    val id: String,
+    val fileName: String,
+    val isVideo: Boolean,
+    val status: String = "Ready",
+    val isDone: Boolean = false,
+    val isError: Boolean = false,
+)
+
+data class BatchUiState(
+    val items: List<BatchItemState> = emptyList(),
+    val stripOptions: StripOptions = StripOptions(removeGps = true),
+    val isRunning: Boolean = false,
+    val completedCount: Int = 0,
+    val failedCount: Int = 0,
+    val finished: Boolean = false,
+) {
+    val active: Boolean get() = items.isNotEmpty()
+}
+
 data class MettUiState(
     val fileName: String? = null,
     val previewBitmap: Bitmap? = null,
@@ -41,26 +61,50 @@ data class MettUiState(
     val pendingExifEdits: Map<String, String?> = emptyMap(),
     val pendingIptcEdits: Map<String, String?> = emptyMap(),
     val pendingXmpEdits: Map<String, String?> = emptyMap(),
+    val pendingVideoEdits: Map<String, String?> = emptyMap(),
     val rawXmpOverride: String? = null,
     val stripOptions: StripOptions = StripOptions(),
+    val batch: BatchUiState = BatchUiState(),
 ) {
     val pendingChangeCount: Int
         get() = pendingExifEdits.size +
             pendingIptcEdits.size +
             pendingXmpEdits.size +
+            pendingVideoEdits.size +
             (if (rawXmpOverride != null) 1 else 0) +
             (if (stripOptions.removeGps) 1 else 0) +
             (if (stripOptions.removeAllExif) 1 else 0) +
             (if (stripOptions.removeAllIptc) 1 else 0) +
-            (if (stripOptions.removeAllXmp) 1 else 0)
+            (if (stripOptions.removeAllXmp) 1 else 0) +
+            (if (stripOptions.removeAllVideoMeta) 1 else 0)
 }
 
 private enum class InspectorTab(val label: String) {
     OVERVIEW("Overview"),
     EXIF("EXIF"),
     IPTC("IPTC"),
+    VIDEO("Video"),
     XMP("XMP"),
 }
+
+private val COMMON_VIDEO_FIELDS = listOf(
+    "mp4:title" to "Title (iTunes ©nam)",
+    "mp4:artist" to "Artist / Author (©ART)",
+    "mp4:album" to "Album (©alb)",
+    "mp4:date" to "Creation Date (©day)",
+    "mp4:encoder" to "Encoder / Software (©too)",
+    "mp4:copyright" to "Copyright (©cpy)",
+    "mp4:description" to "Description (desc)",
+    "mp4:comment" to "Comment (©cmt)",
+    "qt:com.apple.quicktime.title" to "QuickTime Title",
+    "qt:com.apple.quicktime.author" to "QuickTime Author",
+    "qt:com.apple.quicktime.copyright" to "QuickTime Copyright",
+    "qt:com.apple.quicktime.description" to "QuickTime Description",
+    "qt:com.apple.quicktime.make" to "QuickTime Make",
+    "qt:com.apple.quicktime.model" to "QuickTime Model",
+    "qt:com.apple.quicktime.software" to "QuickTime Software",
+    "qt:com.apple.quicktime.creationdate" to "QuickTime Creation Date",
+)
 
 private val COMMON_EXIF_FIELDS = listOf(
     "ifd0:0x013b" to "Artist / Author",
@@ -101,14 +145,19 @@ private val COMMON_XMP_FIELDS = listOf(
 @Composable
 fun MettScreen(
     state: MettUiState,
-    onPickImage: () -> Unit,
+    onPickMedia: () -> Unit,
+    onPickMultiple: () -> Unit,
     onEditExif: (key: String, value: String?) -> Unit,
     onEditIptc: (key: String, value: String?) -> Unit,
     onEditXmp: (key: String, value: String?) -> Unit,
+    onEditVideo: (key: String, value: String?) -> Unit,
     onRawXmpChange: (String?) -> Unit,
     onStripChange: (StripOptions) -> Unit,
     onResetEdits: () -> Unit,
     onSaveCopy: () -> Unit,
+    onBatchStripChange: (StripOptions) -> Unit,
+    onRunBatchExport: () -> Unit,
+    onClearBatch: () -> Unit,
     onDismissBanner: () -> Unit,
 ) {
     var selectedTab by remember { mutableStateOf(InspectorTab.OVERVIEW) }
@@ -117,6 +166,15 @@ fun MettScreen(
     var showAddDialogFor by remember { mutableStateOf<InspectorTab?>(null) }
     var editingTag by remember { mutableStateOf<MetadataTag?>(null) }
     var showRawXmpEditor by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.report?.fileInfo?.isVideo) {
+        val isVideo = state.report?.fileInfo?.isVideo == true
+        if (isVideo && (selectedTab == InspectorTab.EXIF || selectedTab == InspectorTab.IPTC)) {
+            selectedTab = InspectorTab.OVERVIEW
+        } else if (!isVideo && selectedTab == InspectorTab.VIDEO) {
+            selectedTab = InspectorTab.OVERVIEW
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -159,7 +217,24 @@ fun MettScreen(
                     }
                 },
                 actions = {
-                    if (state.report != null) {
+                    if (state.batch.active) {
+                        if (!state.batch.isRunning) {
+                            IconButton(onClick = onClearBatch) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Close batch",
+                                    tint = MettColors.TextPrimary,
+                                )
+                            }
+                        }
+                    } else if (state.report != null) {
+                        IconButton(onClick = onPickMultiple) {
+                            Icon(
+                                Icons.Rounded.Collections,
+                                contentDescription = "Batch clean & export",
+                                tint = MettColors.TextPrimary,
+                            )
+                        }
                         IconButton(onClick = { showCleanSheet = true }) {
                             Icon(
                                 Icons.Rounded.CleaningServices,
@@ -167,10 +242,10 @@ fun MettScreen(
                                 tint = MettColors.TextPrimary,
                             )
                         }
-                        IconButton(onClick = onPickImage) {
+                        IconButton(onClick = onPickMedia) {
                             Icon(
                                 Icons.Rounded.AddPhotoAlternate,
-                                contentDescription = "Pick another image",
+                                contentDescription = "Pick another image or video",
                                 tint = MettColors.Accent,
                             )
                         }
@@ -179,7 +254,7 @@ fun MettScreen(
             )
         },
         bottomBar = {
-            if (state.report != null && state.pendingChangeCount > 0) {
+            if (!state.batch.active && state.report != null && state.pendingChangeCount > 0) {
                 Surface(
                     color = MettColors.Surface,
                     tonalElevation = 8.dp,
@@ -230,19 +305,36 @@ fun MettScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            if (state.isLoading && state.report == null) {
+            if (state.batch.active) {
+                BatchExportView(
+                    batch = state.batch,
+                    onStripChange = onBatchStripChange,
+                    onRunExport = onRunBatchExport,
+                    onAddMore = onPickMultiple,
+                    onClose = onClearBatch,
+                )
+            } else if (state.isLoading && state.report == null) {
                 CircularProgressIndicator(
                     modifier = Modifier.align(Alignment.Center),
                     color = MettColors.Accent,
                 )
             } else if (state.report == null) {
-                EmptyHomeScreen(onPickImage = onPickImage)
+                EmptyHomeScreen(
+                    onPickMedia = onPickMedia,
+                    onPickMultiple = onPickMultiple,
+                )
             } else {
                 val report = state.report
+                val visibleTabs = if (report.fileInfo.isVideo) {
+                    listOf(InspectorTab.OVERVIEW, InspectorTab.VIDEO, InspectorTab.XMP)
+                } else {
+                    listOf(InspectorTab.OVERVIEW, InspectorTab.EXIF, InspectorTab.IPTC, InspectorTab.XMP)
+                }
+                val activeTabIndex = visibleTabs.indexOf(selectedTab).coerceAtLeast(0)
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Compact image header
+                    // Compact media header
                     ImageHeaderCard(
-                        fileName = state.fileName ?: "Selected image",
+                        fileName = state.fileName ?: if (report.fileInfo.isVideo) "Selected video" else "Selected image",
                         bitmap = state.previewBitmap,
                         fileInfo = report.fileInfo,
                         c2pa = report.c2pa,
@@ -250,17 +342,18 @@ fun MettScreen(
 
                     // Tabs
                     ScrollableTabRow(
-                        selectedTabIndex = selectedTab.ordinal,
+                        selectedTabIndex = activeTabIndex,
                         containerColor = MettColors.Bg,
                         contentColor = MettColors.Accent,
                         edgePadding = 16.dp,
                         divider = { HorizontalDivider(color = MettColors.Border) },
                     ) {
-                        InspectorTab.entries.forEach { tab ->
+                        visibleTabs.forEach { tab ->
                             val count = when (tab) {
                                 InspectorTab.OVERVIEW -> null
                                 InspectorTab.EXIF -> report.exifTags.size
                                 InspectorTab.IPTC -> report.iptcTags.size
+                                InspectorTab.VIDEO -> report.videoTags.size
                                 InspectorTab.XMP -> report.xmpTags.size
                             }
                             Tab(
@@ -313,6 +406,17 @@ fun MettScreen(
                             },
                             canAdd = report.fileInfo.format == "JPEG",
                         )
+                        InspectorTab.VIDEO -> TagListTabContent(
+                            tab = InspectorTab.VIDEO,
+                            tags = mergePending(report.videoTags, state.pendingVideoEdits),
+                            removedAll = state.stripOptions.removeAllVideoMeta,
+                            searchQuery = searchQuery,
+                            onSearchChange = { searchQuery = it },
+                            onEditClick = { editingTag = it },
+                            onDeleteClick = { onEditVideo(it.key, null) },
+                            onAddClick = { showAddDialogFor = InspectorTab.VIDEO },
+                            emptyHint = "No QuickTime or iTunes metadata tags found in this video.",
+                        )
                         InspectorTab.XMP -> TagListTabContent(
                             tab = InspectorTab.XMP,
                             tags = mergePending(report.xmpTags, state.pendingXmpEdits),
@@ -362,6 +466,7 @@ fun MettScreen(
                 when {
                     tag.key.startsWith("iptc:") -> onEditIptc(tag.key, newValue)
                     tag.key.startsWith("xmp:") -> onEditXmp(tag.key, newValue)
+                    tag.key.startsWith("mp4:") || tag.key.startsWith("qt:") -> onEditVideo(tag.key, newValue)
                     else -> onEditExif(tag.key, newValue)
                 }
                 editingTag = null
@@ -374,6 +479,7 @@ fun MettScreen(
         val options = when (tab) {
             InspectorTab.EXIF -> COMMON_EXIF_FIELDS
             InspectorTab.IPTC -> COMMON_IPTC_FIELDS
+            InspectorTab.VIDEO -> COMMON_VIDEO_FIELDS
             InspectorTab.XMP -> COMMON_XMP_FIELDS
             InspectorTab.OVERVIEW -> emptyList()
         }
@@ -385,6 +491,7 @@ fun MettScreen(
                 when (tab) {
                     InspectorTab.EXIF -> onEditExif(key, value)
                     InspectorTab.IPTC -> onEditIptc(key, value)
+                    InspectorTab.VIDEO -> onEditVideo(key, value)
                     InspectorTab.XMP -> onEditXmp(key, value)
                     InspectorTab.OVERVIEW -> {}
                 }
@@ -417,7 +524,10 @@ fun MettScreen(
 }
 
 @Composable
-private fun EmptyHomeScreen(onPickImage: () -> Unit) {
+private fun EmptyHomeScreen(
+    onPickMedia: () -> Unit,
+    onPickMultiple: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -444,21 +554,25 @@ private fun EmptyHomeScreen(onPickImage: () -> Unit) {
         Text("Inspect before you share", style = MaterialTheme.typography.headlineLarge)
         Spacer(Modifier.height(10.dp))
         Text(
-            "View and edit EXIF, IPTC, and XMP tags locally on your device—with a read-only C2PA / Content Credentials check powered by Rust.",
+            "View and edit EXIF, IPTC, XMP, and MP4/MOV video tags locally on your device—with a read-only C2PA check powered by Rust.",
             style = MaterialTheme.typography.bodyMedium,
             color = MettColors.TextSecondary,
             modifier = Modifier.padding(horizontal = 8.dp),
         )
         Spacer(Modifier.height(24.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             FormatChip("JPEG")
             FormatChip("PNG")
             FormatChip("WebP")
-            FormatChip("Rust Core")
+            FormatChip("MP4")
+            FormatChip("MOV")
         }
         Spacer(Modifier.height(32.dp))
         Button(
-            onClick = onPickImage,
+            onClick = onPickMedia,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp),
@@ -470,13 +584,233 @@ private fun EmptyHomeScreen(onPickImage: () -> Unit) {
         ) {
             Icon(Icons.Rounded.PhotoLibrary, contentDescription = null)
             Spacer(Modifier.width(10.dp))
-            Text("Pick an Image", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text("Pick Image or Video", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onPickMultiple,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MettColors.Accent.copy(alpha = 0.55f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MettColors.Accent),
+        ) {
+            Icon(Icons.Rounded.Collections, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("Batch Clean & Export", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(12.dp))
         Text(
             "No uploads • Originals are never overwritten",
             style = MaterialTheme.typography.bodySmall,
         )
+    }
+}
+
+@Composable
+private fun BatchExportView(
+    batch: BatchUiState,
+    onStripChange: (StripOptions) -> Unit,
+    onRunExport: () -> Unit,
+    onAddMore: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val total = batch.items.size
+    val done = batch.completedCount + batch.failedCount
+    val progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Batch Clean & Export ($total)",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        "Applies the selected privacy clean options to every image and video and saves new copies. C2PA remains untouched.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MettColors.TextSecondary,
+                    )
+                }
+            }
+
+            if (batch.isRunning || batch.finished) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                            color = MettColors.Accent,
+                            trackColor = MettColors.SurfaceElevated,
+                        )
+                        Text(
+                            if (batch.isRunning) {
+                                "Processing $done of $total..."
+                            } else {
+                                "Done: ${batch.completedCount} exported" +
+                                    if (batch.failedCount > 0) ", ${batch.failedCount} failed" else ""
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (batch.failedCount > 0 && batch.finished) MettColors.Warning else MettColors.Success,
+                        )
+                    }
+                }
+            }
+
+            item {
+                Text("Clean Options", style = MaterialTheme.typography.titleMedium)
+            }
+            item {
+                CleanToggleRow(
+                    title = "Remove GPS Location",
+                    subtitle = "Strips EXIF GPS and MP4/MOV location tags",
+                    checked = batch.stripOptions.removeGps,
+                    onCheckedChange = { if (!batch.isRunning) onStripChange(batch.stripOptions.copy(removeGps = it)) },
+                )
+            }
+            item {
+                CleanToggleRow(
+                    title = "Remove All EXIF (Images)",
+                    subtitle = "Camera, lens, and device info in JPEG/PNG/WebP",
+                    checked = batch.stripOptions.removeAllExif,
+                    onCheckedChange = { if (!batch.isRunning) onStripChange(batch.stripOptions.copy(removeAllExif = it)) },
+                )
+            }
+            item {
+                CleanToggleRow(
+                    title = "Remove All IPTC (JPEG)",
+                    subtitle = "Author, captions, keywords, and copyright",
+                    checked = batch.stripOptions.removeAllIptc,
+                    onCheckedChange = { if (!batch.isRunning) onStripChange(batch.stripOptions.copy(removeAllIptc = it)) },
+                )
+            }
+            item {
+                CleanToggleRow(
+                    title = "Remove All Video Metadata (MP4/MOV)",
+                    subtitle = "QuickTime and iTunes metadata tags",
+                    checked = batch.stripOptions.removeAllVideoMeta,
+                    onCheckedChange = { if (!batch.isRunning) onStripChange(batch.stripOptions.copy(removeAllVideoMeta = it)) },
+                )
+            }
+            item {
+                CleanToggleRow(
+                    title = "Remove All XMP (All Media)",
+                    subtitle = "Structured XMP and embedded XML packets",
+                    checked = batch.stripOptions.removeAllXmp,
+                    onCheckedChange = { if (!batch.isRunning) onStripChange(batch.stripOptions.copy(removeAllXmp = it)) },
+                )
+            }
+
+            item {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Selected Media", style = MaterialTheme.typography.titleMedium)
+                    if (!batch.isRunning) {
+                        TextButton(onClick = onAddMore) {
+                            Text("Reselect", color = MettColors.Accent)
+                        }
+                    }
+                }
+            }
+
+            items(batch.items, key = { it.id }) { item ->
+                Surface(
+                    color = MettColors.Surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MettColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            if (item.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = MettColors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                item.fileName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                item.status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when {
+                                    item.isError -> MettColors.Danger
+                                    item.isDone -> MettColors.Success
+                                    else -> MettColors.TextSecondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        when {
+                            item.isError -> Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = MettColors.Danger, modifier = Modifier.size(18.dp))
+                            item.isDone -> Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MettColors.Success, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        Surface(
+            color = MettColors.Surface,
+            border = BorderStroke(1.dp, MettColors.Border),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onClose,
+                    enabled = !batch.isRunning,
+                ) {
+                    Text(if (batch.finished) "Done" else "Cancel", color = MettColors.TextSecondary)
+                }
+                Button(
+                    onClick = onRunExport,
+                    enabled = !batch.isRunning && total > 0,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MettColors.Accent,
+                        contentColor = Color(0xFF04131D),
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (batch.isRunning) "Exporting..." else if (batch.finished) "Export Again ($total)" else "Clean & Export All ($total)",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -514,15 +848,25 @@ private fun ImageHeaderCard(
         Column(modifier = Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MettColors.SurfaceElevated),
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MettColors.SurfaceElevated),
+                        )
+                        if (fileInfo.isVideo) {
+                            Icon(
+                                Icons.Rounded.PlayCircleFilled,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.88f),
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -531,7 +875,11 @@ private fun ImageHeaderCard(
                             .background(MettColors.SurfaceElevated),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.Image, contentDescription = null, tint = MettColors.TextSecondary)
+                        Icon(
+                            if (fileInfo.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = MettColors.TextSecondary,
+                        )
                     }
                 }
                 Spacer(Modifier.width(12.dp))
@@ -546,8 +894,9 @@ private fun ImageHeaderCard(
                     val dims = if (fileInfo.width != null && fileInfo.height != null) {
                         "${fileInfo.width}×${fileInfo.height} • "
                     } else ""
+                    val dur = fileInfo.durationSeconds?.let { "${formatDuration(it)} • " } ?: ""
                     Text(
-                        "${fileInfo.format} • $dims${formatBytes(fileInfo.fileSizeBytes)}",
+                        "${fileInfo.format} • $dims$dur${formatBytes(fileInfo.fileSizeBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -557,8 +906,12 @@ private fun ImageHeaderCard(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                StatusBadge("EXIF", active = fileInfo.hasExif, color = MettColors.Accent)
-                StatusBadge("IPTC", active = fileInfo.hasIptc, color = MettColors.Accent)
+                if (fileInfo.isVideo) {
+                    StatusBadge("VIDEO", active = fileInfo.hasVideoMeta, color = MettColors.Accent)
+                } else {
+                    StatusBadge("EXIF", active = fileInfo.hasExif, color = MettColors.Accent)
+                    StatusBadge("IPTC", active = fileInfo.hasIptc, color = MettColors.Accent)
+                }
                 StatusBadge("XMP", active = fileInfo.hasXmp, color = MettColors.Accent)
                 if (fileInfo.hasGps) {
                     StatusBadge("GPS", active = true, color = MettColors.Warning)
@@ -645,22 +998,33 @@ private fun OverviewTabContent(
         // Metadata Summary Grid
         Text("Metadata Summary", style = MaterialTheme.typography.titleMedium)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            SummaryTile(
-                modifier = Modifier.weight(1f),
-                title = "EXIF",
-                count = if (stripOptions.removeAllExif) "Cleared" else "${report.exifTags.size} tags",
-                highlight = report.fileInfo.hasGps && !stripOptions.removeGps,
-                sub = if (report.fileInfo.hasGps) "Includes GPS" else "Camera & device",
-                onClick = { onJumpToTab(InspectorTab.EXIF) },
-            )
-            SummaryTile(
-                modifier = Modifier.weight(1f),
-                title = "IPTC",
-                count = if (stripOptions.removeAllIptc) "Cleared" else "${report.iptcTags.size} tags",
-                highlight = false,
-                sub = "Author & rights",
-                onClick = { onJumpToTab(InspectorTab.IPTC) },
-            )
+            if (report.fileInfo.isVideo) {
+                SummaryTile(
+                    modifier = Modifier.weight(1f),
+                    title = "VIDEO",
+                    count = if (stripOptions.removeAllVideoMeta) "Cleared" else "${report.videoTags.size} tags",
+                    highlight = report.fileInfo.hasGps && !stripOptions.removeGps,
+                    sub = if (report.fileInfo.hasGps) "Includes GPS" else "QuickTime & iTunes",
+                    onClick = { onJumpToTab(InspectorTab.VIDEO) },
+                )
+            } else {
+                SummaryTile(
+                    modifier = Modifier.weight(1f),
+                    title = "EXIF",
+                    count = if (stripOptions.removeAllExif) "Cleared" else "${report.exifTags.size} tags",
+                    highlight = report.fileInfo.hasGps && !stripOptions.removeGps,
+                    sub = if (report.fileInfo.hasGps) "Includes GPS" else "Camera & device",
+                    onClick = { onJumpToTab(InspectorTab.EXIF) },
+                )
+                SummaryTile(
+                    modifier = Modifier.weight(1f),
+                    title = "IPTC",
+                    count = if (stripOptions.removeAllIptc) "Cleared" else "${report.iptcTags.size} tags",
+                    highlight = false,
+                    sub = "Author & rights",
+                    onClick = { onJumpToTab(InspectorTab.IPTC) },
+                )
+            }
             SummaryTile(
                 modifier = Modifier.weight(1f),
                 title = "XMP",
@@ -869,9 +1233,9 @@ private fun TagRowCard(
                 IconButton(onClick = onEdit) {
                     Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = MettColors.Accent, modifier = Modifier.size(18.dp))
                 }
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = MettColors.Danger, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = MettColors.Danger, modifier = Modifier.size(18.dp))
+                }
             }
         }
     }
@@ -1038,18 +1402,27 @@ private fun QuickCleanSheet(
                 checked = options.removeGps,
                 onCheckedChange = { onChange(options.copy(removeGps = it)) },
             )
-            CleanToggleRow(
-                title = "Remove All EXIF",
-                subtitle = "${report.exifTags.size} camera / device tags",
-                checked = options.removeAllExif,
-                onCheckedChange = { onChange(options.copy(removeAllExif = it)) },
-            )
-            CleanToggleRow(
-                title = "Remove All IPTC",
-                subtitle = "${report.iptcTags.size} author / caption / keyword records",
-                checked = options.removeAllIptc,
-                onCheckedChange = { onChange(options.copy(removeAllIptc = it)) },
-            )
+            if (report.fileInfo.isVideo) {
+                CleanToggleRow(
+                    title = "Remove All Video Metadata",
+                    subtitle = "${report.videoTags.count { it.editable }} QuickTime / iTunes tags",
+                    checked = options.removeAllVideoMeta,
+                    onCheckedChange = { onChange(options.copy(removeAllVideoMeta = it)) },
+                )
+            } else {
+                CleanToggleRow(
+                    title = "Remove All EXIF",
+                    subtitle = "${report.exifTags.size} camera / device tags",
+                    checked = options.removeAllExif,
+                    onCheckedChange = { onChange(options.copy(removeAllExif = it)) },
+                )
+                CleanToggleRow(
+                    title = "Remove All IPTC",
+                    subtitle = "${report.iptcTags.size} author / caption / keyword records",
+                    checked = options.removeAllIptc,
+                    onCheckedChange = { onChange(options.copy(removeAllIptc = it)) },
+                )
+            }
             CleanToggleRow(
                 title = "Remove All XMP",
                 subtitle = "${report.xmpTags.size} structured XMP fields",
@@ -1127,4 +1500,12 @@ private fun formatBytes(bytes: Long): String = when {
     bytes >= 1_048_576 -> String.format("%.1f MB", bytes / 1_048_576.0)
     bytes >= 1_024 -> String.format("%.1f KB", bytes / 1_024.0)
     else -> "$bytes B"
+}
+
+private fun formatDuration(seconds: Double): String {
+    val total = seconds.toLong().coerceAtLeast(0L)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
 }

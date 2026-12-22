@@ -65,6 +65,20 @@ pub fn scan_webp(chunks: &[WebpChunk], xmp: Option<&str>) -> C2paReport {
     build_report(sources, details)
 }
 
+/// Strictly read-only C2PA / Content Credentials scanner for MP4 / MOV (ISOBMFF).
+pub fn scan_mp4(c2pa_box_findings: &[(String, u64)], xmp: Option<&str>) -> C2paReport {
+    let mut sources = Vec::new();
+    let mut details = Vec::new();
+
+    for (label, size) in c2pa_box_findings {
+        push_unique(&mut sources, label);
+        details.push(format!("Found `{label}` ({size} bytes) referencing Content Credentials."));
+    }
+
+    check_xmp_provenance(xmp, &mut sources, &mut details);
+    build_report(sources, details)
+}
+
 fn check_xmp_provenance(xmp: Option<&str>, sources: &mut Vec<String>, details: &mut Vec<String>) {
     let Some(xml) = xmp else {
         return;
