@@ -1,0 +1,12 @@
+# Rust build output
+mett-core/target/
+
+# Android / Gradle build output
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/.idea/
+*.iml
+*.keystore
+*.jks
