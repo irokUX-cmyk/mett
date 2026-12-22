@@ -1,6 +1,7 @@
 pub mod c2pa;
 pub mod containers;
 pub mod exif;
+pub mod ffi;
 pub mod iptc;
 pub mod jni_bridge;
 pub mod models;

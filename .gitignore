@@ -10,3 +10,9 @@ android/.idea/
 *.iml
 *.keystore
 *.jks
+
+# iOS / Xcode generated output
+ios/Frameworks/
+ios/build/
+ios/Mett.xcodeproj/
+ios/*.ipa

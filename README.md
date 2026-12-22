@@ -15,5 +15,7 @@
 Download the latest universal APK (`arm64-v8a` + `x86_64`) from the [Releases](https://github.com/irokUX-cmyk/mett/releases) page.
 
 ## Architecture
-- `mett-core/` — Pure Rust metadata engine compiled via `cargo-ndk` into `libmett_core.so`
+- `mett-core/` — Pure Rust metadata engine compiled via `cargo-ndk` (Android `libmett_core.so`) and C-FFI (iOS `MettCore.xcframework`)
 - `android/` — Native Android app (Kotlin, Jetpack Compose, Material 3, Android Photo Picker)
+- `ios/` — Native iOS app (SwiftUI, `PhotosPicker`, `PHPhotoLibrary`, XcodeGen spec)
+- `.github/workflows/ios.yml` — Automated macOS build producing `Mett-unsigned.ipa` (for AltStore / Sideloadly / Xcode)
